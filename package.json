@@ -13,7 +13,7 @@
   "author": "",
   "license": "ISC",
   "devDependencies": {
-    "@niivue/niivue": "^0.69.0",
+    "@niivue/niivue": "1.0.0-rc.371",
     "vite": "^8.3.0"
   }
 }

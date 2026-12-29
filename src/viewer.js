@@ -1,4 +1,4 @@
-import { Niivue, NVImage } from '@niivue/niivue';
+import NiiVue, { OVERLAY_COLOR_BLEND, SHOW_RENDER, SLICE_TYPE } from '@niivue/niivue';
 import { ORGANS, dataUrl } from './data-config.js';
 
 const rgb = (hex) => hex.match(/\w\w/g).map((v) => parseInt(v, 16));
@@ -7,46 +7,46 @@ const hasGzipMagic = (bytes) => bytes.length >= 2 && bytes[0] === 0x1f && bytes[
 /** Thin NiiVue adapter: UI never needs to know volume indices or WebGL details. */
 export class CTViewer {
   constructor(canvasId, onLocation) {
-    this.nv = new Niivue({
-      backColor: [0.035, 0.055, 0.1, 1], crosshairColor: [0.2, 0.85, 1, 0.9],
-      crosshairWidth: 1, isColorbar: false, isOrientCube: true, isNearestInterpolation: true,
-      // NiiVue draws this marker at scene.crosshairPos in the volume render.
-      show3Dcrosshair: true,
-      // Slice constants are instance properties in the installed NiiVue API.
-      sliceType: 3, multiplanarForceRender: true, loadingText: '',
+    this.nv = new NiiVue({
+      backgroundColor: [0.035, 0.055, 0.1, 1], crosshairColor: [0.2, 0.85, 1, 0.9],
+      crosshairWidth: 2, crosshairGap: 0, isColorbarVisible: false, isOrientCubeVisible: true, volumeIsNearestInterpolation: true,
+      // NiiVue draws this marker at crosshairPos in the volume render.
+      is3DCrosshairVisible: true,
+      sliceType: SLICE_TYPE.MULTIPLANAR, showRender: SHOW_RENDER.ALWAYS, placeholderText: '',
+      // Default ADDITIVE blending tints voxels where masks overlap.
+      volumeOverlayColorBlend: OVERLAY_COLOR_BLEND.OVER,
+      // The UI's own drop handler loads files; NiiVue's would load them twice.
+      isDragDropEnabled: false,
     });
     this.canvasId = canvasId;
     this.crosshairOn = true;
     this.cutAtCrosshair = false;
-    this.nv.onLocationChange = (location) => {
+    this.nv.addEventListener('locationChange', ({ detail: location }) => {
+      this.location = location;
       if (this.cutAtCrosshair) this.updateCrosshairClip();
       onLocation(location, this.maskHitsAtLocation(location));
-    };
+    });
   }
 
   async init() {
     await this.nv.attachTo(this.canvasId);
-    // NiiVue updates scene.crosshairPos before this listener runs, so this
+    // NiiVue emits locationChange before this listener runs, so this
     // reports the exact voxels inspected after a 2D click.
     document.getElementById(this.canvasId).addEventListener('click', () => this.logCrosshairMaskHits());
   }
 
   maskHitsAtLocation(location) {
-    const mm = location?.mm ?? this.nv.frac2mm(this.nv.scene.crosshairPos, 0, true);
     return ORGANS.map((organ, index) => {
-      const volume = this.nv.volumes[index + 1];
-      if (!volume) return null;
-      const vox = volume.mm2vox(mm);
-      const value = volume.getValue(vox[0], vox[1], vox[2], volume.frame4D);
-      return { id: organ.id, name: organ.name, value, vox: [...vox] };
+      const sample = location?.values[index + 1];
+      return sample && { id: organ.id, name: organ.name, value: sample.value, vox: sample.vox };
     }).filter((mask) => mask && Number(mask.value) > 0.5);
   }
 
   logCrosshairMaskHits() {
-    const vox = this.nv.frac2vox(this.nv.scene.crosshairPos);
-    const hits = this.maskHitsAtLocation();
+    if (!this.location) return;
+    const hits = this.maskHitsAtLocation(this.location);
     console.debug('BodyMaps click:', JSON.stringify({
-      crosshairVox: [...vox],
+      crosshairVox: this.location.vox,
       maskHits: hits.map(({ name, vox: maskVox, value }) => ({ name, vox: maskVox, value })),
     }));
   }
@@ -54,8 +54,8 @@ export class CTViewer {
   async loadDefault(onProgress, maskCount = ORGANS.length) {
     const volumes = [
       // Keep the filename so NiiVue can select its NIfTI loader.
-      { url: dataUrl('ct.nii.gz'), name: 'ct.nii.gz', colormap: 'gray', cal_min: -160, cal_max: 240, trustCalMinMax: true },
-      ...ORGANS.slice(0, maskCount).map((organ) => ({ url: dataUrl(`segmentations/${organ.id}.nii.gz`), name: `${organ.id}.nii.gz`, opacity: organ.opacity, cal_min: 0.5, cal_max: 1, trustCalMinMax: true })),
+      { url: dataUrl('ct.nii.gz'), name: 'ct.nii.gz', colormap: 'gray', calMin: -160, calMax: 240 },
+      ...ORGANS.slice(0, maskCount).map((organ) => ({ url: dataUrl(`segmentations/${organ.id}.nii.gz`), name: `${organ.id}.nii.gz`, opacity: organ.opacity, calMin: 0.5, calMax: 1 })),
     ];
 
     let completed = 0;
@@ -72,53 +72,43 @@ export class CTViewer {
       // decompressed, while a raw .nii.gz file keeps its gzip magic. NiiVue
       // uses the supplied extension to choose the matching decoder.
       const name = compressed ? volume.name : volume.name.replace(/\.gz$/i, '');
-      loaded.push(await NVImage.loadFromUrl({ ...volume, url: buffer, name }));
+      loaded.push({ ...volume, url: new File([buffer], name), name });
       completed += 1;
       onProgress(completed, volumes.length, volume.name);
     }
     onProgress(completed, volumes.length, 'adding volumes');
-    this.nv.volumes = [];
-    loaded.forEach((volume) => this.nv.addVolume(volume));
-    onProgress(completed, volumes.length, 'applying colormaps');
-    this.configureMaskColormaps(maskCount);
+    ORGANS.slice(0, maskCount).forEach((organ, index) => { loaded[index + 1].colormap = this.addMaskColormap(index, organ.color); });
+    await this.nv.loadVolumes(loaded);
     // The initial NiiVue options already select the multiplanar layout.
-    // Avoid a redundant setSliceType() here: it synchronously redraws while
+    // Avoid redundantly setting sliceType here: it synchronously redraws while
     // the loading overlay is still visible and was the CT-only hang point.
   }
 
-  configureMaskColormaps(maskCount) {
-    ORGANS.slice(0, maskCount).forEach((organ, index) => {
-      const [r, g, b] = rgb(organ.color);
-      const key = `bodymaps-${index}`;
-      this.nv.addColormap(key, { R: [0, r], G: [0, g], B: [0, b], A: [0, 255], I: [0, 255] });
-      this.nv.volumes[index + 1].colormap = key;
-    });
-    this.nv.updateGLVolume();
+  addMaskColormap(index, color) {
+    const [r, g, b] = rgb(color);
+    return this.nv.addColormap(`bodymaps-${index}`, { R: [0, r], G: [0, g], B: [0, b], A: [0, 255], I: [0, 255] });
   }
 
   setMaskColor(index, color) {
-    const [r, g, b] = rgb(color);
-    const key = `bodymaps-${index}`;
-    this.nv.addColormap(key, { R: [0, r], G: [0, g], B: [0, b], A: [0, 255], I: [0, 255] });
-    const volume = this.nv.volumes[index + 1];
-    if (volume) this.nv.setColormap(volume.id, key);
+    const colormap = this.addMaskColormap(index, color);
+    if (this.nv.volumes[index + 1]) this.nv.setVolume(index + 1, { colormap });
   }
-  setMaskVisible(index, visible) { this.nv.setOpacity(index + 1, visible ? Number(ORGANS[index].opacity) : 0); }
-  setMaskOpacity(index, opacity) { ORGANS[index].opacity = Number(opacity); this.nv.setOpacity(index + 1, Number(opacity)); }
+  setMaskVisible(index, visible) { this.setVolumeOpacity(index, visible ? Number(ORGANS[index].opacity) : 0); }
+  setMaskOpacity(index, opacity) { ORGANS[index].opacity = Number(opacity); this.setVolumeOpacity(index, Number(opacity)); }
+  setVolumeOpacity(index, opacity) { if (this.nv.volumes[index + 1]) this.nv.setVolume(index + 1, { opacity }); }
   setWindowLevel(window, level) {
-    const ct = this.nv.volumes[0]; if (!ct) return;
-    ct.cal_min = Number(level) - Number(window) / 2; ct.cal_max = Number(level) + Number(window) / 2;
-    this.nv.updateGLVolume();
+    if (!this.nv.volumes[0]) return;
+    this.nv.setVolume(0, { calMin: Number(level) - Number(window) / 2, calMax: Number(level) + Number(window) / 2 });
   }
   setView(view) {
-    const types = { grid: this.nv.sliceTypeMultiplanar, axial: this.nv.sliceTypeAxial, coronal: this.nv.sliceTypeCoronal, sagittal: this.nv.sliceTypeSagittal, render: this.nv.sliceTypeRender };
-    this.nv.setSliceType(types[view]); this.nv.drawScene();
+    const types = { grid: SLICE_TYPE.MULTIPLANAR, axial: SLICE_TYPE.AXIAL, coronal: SLICE_TYPE.CORONAL, sagittal: SLICE_TYPE.SAGITTAL, render: SLICE_TYPE.RENDER };
+    this.nv.sliceType = types[view];
   }
   updateCrosshairClip() {
     // setClipPlanes() takes [depth, azimuth, elevation]. An elevation of -90
-    // gives an axial (Z) plane; depth is measured from the volume centre.
-    const z = this.nv.scene.crosshairPos[2];
-    this.nv.setClipPlanes([[z - 0.5, 0, -90]]);
+    // gives an axial (Z) plane; depth is measured down from the volume centre.
+    const z = this.nv.crosshairPos[2];
+    this.nv.setClipPlanes([[0.5 - z, 0, -90]]);
   }
   setCutAtCrosshair(enabled) {
     this.cutAtCrosshair = enabled;
@@ -128,14 +118,14 @@ export class CTViewer {
     else this.nv.setClipPlanes([[2, 0, 0]]);
     return this.cutAtCrosshair;
   }
-  toggleCrosshair() { this.crosshairOn = !this.crosshairOn; this.nv.opts.crosshairWidth = this.crosshairOn ? 1 : 0; this.nv.drawScene(); return this.crosshairOn; }
-  resetView() { this.nv.setSliceType(this.nv.sliceTypeMultiplanar); this.nv.drawScene(); }
+  toggleCrosshair() { this.crosshairOn = !this.crosshairOn; this.nv.crosshairWidth = this.crosshairOn ? 2 : 0; return this.crosshairOn; }
+  resetView() { this.nv.sliceType = SLICE_TYPE.MULTIPLANAR; }
   async loadFiles(files) {
     if (!files.length) return;
-    this.nv.volumes.slice().forEach((volume) => this.nv.removeVolume(volume));
-    const loaded = await Promise.all([...files].map((file) => NVImage.loadFromFile({ file, name: file.name, colormap: 'gray' })));
-    loaded.forEach((volume, i) => this.nv.addVolume(volume));
-    loaded.slice(1).forEach((_, index) => { this.nv.volumes[index + 1].cal_min = 0.5; this.nv.volumes[index + 1].cal_max = 1; this.setMaskColor(index % ORGANS.length, ORGANS[index % ORGANS.length].color); });
-    this.nv.drawScene();
+    await this.nv.loadVolumes([...files].map((file, i) => {
+      const volume = { url: file, name: file.name, colormap: 'gray' };
+      const index = (i - 1) % ORGANS.length;
+      return i ? { ...volume, colormap: this.addMaskColormap(index, ORGANS[index].color), calMin: 0.5, calMax: 1 } : volume;
+    }));
   }
 }
